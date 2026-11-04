@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment
+.venv/
+venv/
+
+# PyInstaller / Nuitka build output
+build/
+dist/
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+nuitka-crash-report.xml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
