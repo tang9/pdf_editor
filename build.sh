@@ -32,6 +32,12 @@ echo "Installing dependencies (PySide6, PyMuPDF, PyInstaller) ..."
 echo "Generating icons from assets/icon.png ..."
 python3 tools/make_icons.py || echo "Icon generation skipped (install Pillow in your global Python to enable)."
 
+# Download the OCR language data (stdlib only). Non-fatal: without it OCR is just disabled.
+echo "Fetching OCR language data ..."
+"$PY" tools/get_tessdata.py || echo "OCR data download failed - building without OCR."
+EXTRA=()
+ls tessdata/*.traineddata >/dev/null 2>&1 && EXTRA=(--add-data "tessdata:tessdata")
+
 # macOS uses .icns for the bundle icon; the whole assets/ folder is bundled either way.
 if [ "$(uname)" = "Darwin" ]; then
     ICON=(--icon assets/icon.icns)
@@ -44,6 +50,7 @@ echo "Building with PyInstaller ($MODE) ..."
     --name "PDF Editor" \
     "${ICON[@]}" \
     --add-data "assets:assets" \
+    "${EXTRA[@]}" \
     --exclude-module PIL --exclude-module numpy \
     ${BUNDLE_ID:+--osx-bundle-identifier "$BUNDLE_ID"} \
     main.py

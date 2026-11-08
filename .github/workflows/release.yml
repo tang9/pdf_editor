@@ -43,6 +43,9 @@ jobs:
       - name: Generate icons
         run: python tools/make_icons.py
 
+      - name: Fetch OCR language data
+        run: python tools/get_tessdata.py
+
       # ---- Windows ----
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -51,6 +54,7 @@ jobs:
           --name "PDF Editor"
           --icon assets/icon.ico
           --add-data "assets;assets"
+          --add-data "tessdata;tessdata"
           --exclude-module PIL --exclude-module numpy --exclude-module PyQt5
           main.py
 
@@ -66,6 +70,7 @@ jobs:
           --name "PDF Editor"
           --icon assets/icon.icns
           --add-data "assets:assets"
+          --add-data "tessdata:tessdata"
           --exclude-module PIL --exclude-module numpy --exclude-module PyQt5
           --osx-bundle-identifier com.openpdftools.pdfeditor
           main.py

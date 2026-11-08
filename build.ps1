@@ -42,6 +42,16 @@ try {
     Write-Host "Icon generation skipped (install Pillow in your global Python to enable): $_" -ForegroundColor Yellow
 }
 
+# Download the OCR language data (stdlib only). Non-fatal: without it OCR is just disabled.
+Write-Host "Fetching OCR language data ..." -ForegroundColor Cyan
+try {
+    & $py tools\get_tessdata.py
+} catch {
+    Write-Host "OCR data download failed - building without OCR: $_" -ForegroundColor Yellow
+}
+$extra = @()
+if (Test-Path (Join-Path $PSScriptRoot 'tessdata\*.traineddata')) { $extra += @('--add-data', 'tessdata;tessdata') }
+
 $mode = if ($OneFile) { "--onefile" } else { "--onedir" }
 
 Write-Host "Building with PyInstaller ($mode) ..." -ForegroundColor Cyan
@@ -49,6 +59,7 @@ Write-Host "Building with PyInstaller ($mode) ..." -ForegroundColor Cyan
     --name "PDF Editor" `
     --icon assets\icon.ico `
     --add-data "assets;assets" `
+    @extra `
     --exclude-module PIL --exclude-module numpy `
     main.py
 

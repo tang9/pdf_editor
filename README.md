@@ -25,6 +25,7 @@ Prebuilt Windows and macOS binaries are attached to each [GitHub Release](../../
 **Reading**
 - Continuous scrolling, zoom (fit width / fit page / custom, Ctrl + wheel, macOS trackpad pinch), page jump.
 - **Sidebar** (F4) with three views: **Pages** (thumbnails), **Bookmarks** (the PDF's outline — click to jump to the exact spot) and **Notes** (every annotation, grouped by page, with the highlighted text or text-box content; click to jump, double-click a text box to edit, right-click to delete).
+- **Find text** (Ctrl+F): search the whole document, jump between matches (Enter / Shift+Enter), with every hit highlighted. Chinese / Japanese / Korean phrases match even when split across lines or broken up by OCR spaces, and full-width / half-width forms are treated alike. Searches the real text layer, so image-only scans need OCR first (see below).
 - Pages render on demand and stay crisp on high-DPI / scaled displays.
 - **Reading background** for eye comfort: Normal / Sepia / Green / Dark (night mode) — a view-only tint, the file is unchanged. The choice is remembered.
 
@@ -43,7 +44,7 @@ Prebuilt Windows and macOS binaries are attached to each [GitHub Release](../../
 **Annotations** (saved into the PDF)
 - Highlight selected text, with a choice of highlight color.
 - Pen (freehand), rectangle, line and arrow, with a color picker and line width.
-- Text boxes that auto-fit their content, with a selectable font size.
+- Text boxes that auto-fit their content, with a selectable font size (Chinese / Japanese / Korean text included).
 - Move an annotation by dragging, edit a text box's text or font size, delete a single annotation or all annotations on a page.
 - **Flatten PDF…** (File menu): export a new PDF — for a chosen page range — with annotations baked into the page content (still vector, text stays selectable).
 
@@ -57,6 +58,18 @@ Prebuilt Windows and macOS binaries are attached to each [GitHub Release](../../
 - **Auto-crop**: detects the page inside a photographed background and trims the surroundings away. Both can be turned off in the dialog.
 - Modes: Color / Grayscale / Black & white, each with Light / Medium / Strong intensity.
 - Output is a compact image-based PDF (JPEG, or 1-bit PNG for B&W), chosen for the smallest size.
+
+**Fillable forms**
+- Fill in PDF forms (AcroForm) right on the page: text fields (single and multi-line), check boxes, radio buttons, drop-downs and list boxes. Fillable fields are tinted so they are easy to spot (View → Highlight form fields).
+- Tab / Shift+Tab move between fields, Enter or clicking elsewhere keeps the value, Esc cancels. Every change can be undone.
+- Values are saved as standard form data, so the PDF stays fillable in other readers. Chinese / Japanese / Korean text is supported.
+- Flatten PDF can also flatten the form, turning the filled-in values into a fixed part of the page.
+- Not supported: XFA (dynamic) forms, form JavaScript (calculations / validation), and signing signature fields.
+
+**OCR** (File → Make searchable (OCR)…)
+- Adds an invisible text layer to scanned / image-only pages so they can be searched, selected and copied. Saves a new PDF — the open file is not changed.
+- Pages that already contain text are kept as they are (no rasterizing), so mixed documents stay sharp.
+- Languages: English, Chinese (Simplified), or both. The engine is built into PyMuPDF; only the language data files are needed.
 
 **General**
 - Modern light and dark appearance that follows the system setting, with a compact icon toolbar (hover any button for its name and shortcut).
@@ -117,6 +130,8 @@ Notes: add `--onefile` for a single executable. `--windows-icon-from-ico` / `--m
 
 Icons: `icon.ico` (Windows) and `icon.icns` (macOS) are generated from `icon.png`.
 
+OCR language data: `python tools/get_tessdata.py` downloads `eng` and `chi_sim` (Tesseract *tessdata_fast* models) into `tessdata/` (git-ignored). The build scripts and the release workflow run it and bundle the folder automatically; without it the OCR menu just reports that the data is missing. For Nuitka add `--include-data-dir=tessdata=tessdata`.
+
 ### macOS: make it the default PDF app
 
 On macOS `build.sh` also declares PDF support in the app's `Info.plist` (bundle id `com.openpdftools.pdfeditor`), re-signs it ad-hoc and registers it with LaunchServices. Then:
@@ -138,7 +153,8 @@ The first launch may be blocked by Gatekeeper (the app is not notarized): right-
 | `thumbnail_panel.py` | Thumbnail panel; multi-selection and drag-to-reorder |
 | `theme.py` | Light / dark color tokens, palette and style sheet; follows the system appearance |
 | `icons.py` | The app's line icons (inline SVG), tinted for the current theme |
-| `dialogs.py` | Insert, images-to-PDF, merge, crop, page-range and print dialogs |
+| `dialogs.py` | Insert, images-to-PDF, merge, crop, page-range, scan, OCR and print dialogs |
+| `resources.py` | Locates bundled files (assets, OCR language data) from source or a packaged app |
 
 ## Releasing
 

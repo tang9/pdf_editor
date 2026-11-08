@@ -425,6 +425,81 @@ class ScanDialog(QDialog):
         return self.chk_autocrop.isChecked()
 
 
+class OcrDialog(QDialog):
+    """Choose the page range and language for 'Make searchable (OCR)'."""
+
+    def __init__(self, parent, page_count: int, languages):
+        super().__init__(parent)
+        from resources import LANGUAGE_NAMES
+        self.setWindowTitle("Make Searchable (OCR)")
+        self._count = page_count
+        self._pages = None
+
+        self.all_pages = QRadioButton(f"All pages ({page_count})")
+        self.some_pages = QRadioButton("Pages:")
+        self.all_pages.setChecked(True)
+        self.range_edit = QLineEdit()
+        self.range_edit.setPlaceholderText(f"e.g. 1-3, 5, 8-{page_count}")
+        self.range_edit.setEnabled(False)
+        self.some_pages.toggled.connect(self.range_edit.setEnabled)
+        self.range_edit.textEdited.connect(lambda: self.some_pages.setChecked(True))
+        group = QButtonGroup(self)
+        group.addButton(self.all_pages)
+        group.addButton(self.some_pages)
+        prow = QHBoxLayout()
+        prow.addWidget(self.some_pages)
+        prow.addWidget(self.range_edit, 1)
+
+        self.lang = QComboBox()
+        for code in languages:
+            self.lang.addItem(LANGUAGE_NAMES.get(code, code), code)
+        # Mixed documents: offer the combination when both are available
+        if "eng" in languages and "chi_sim" in languages:
+            self.lang.addItem("English + Chinese (Simplified)", "eng+chi_sim")
+        if "eng" in languages:
+            self.lang.setCurrentIndex(self.lang.findData("eng"))
+        form = QFormLayout()
+        form.addRow("Language:", self.lang)
+
+        note = QLabel("Saves a new PDF; the open file is not changed. Pages that already "
+                      "contain text are kept as they are; image-only (scanned) pages get an "
+                      "invisible text layer so they can be searched and copied. OCR takes a "
+                      "few seconds per page and may misread some words.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Choose file…")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.all_pages)
+        layout.addLayout(prow)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addWidget(buttons)
+        self.resize(400, self.sizeHint().height())
+
+    def accept(self):
+        if self.some_pages.isChecked():
+            try:
+                self._pages = parse_page_ranges(self.range_edit.text(), self._count)
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid page numbers", str(e))
+                return
+        else:
+            self._pages = list(range(self._count))
+        super().accept()
+
+    def pages(self):
+        return self._pages
+
+    def language(self):
+        return self.lang.currentData()
+
+
 # ---------------------------------------------------------------- Print
 
 class _PrintPreview(QWidget):

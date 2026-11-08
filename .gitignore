@@ -21,3 +21,6 @@ nuitka-crash-report.xml
 Thumbs.db
 .vscode/
 .idea/
+
+# OCR language data (downloaded by tools/get_tessdata.py)
+tessdata/

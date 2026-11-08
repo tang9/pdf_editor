@@ -21,8 +21,9 @@ import sys
 from collections import OrderedDict
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QAbstractScrollArea, QFrame
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF, QTextCursor
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QComboBox, QFrame, QLineEdit,
+                               QListWidget, QListWidgetItem, QPlainTextEdit)
 
 import icons
 import theme
@@ -51,6 +52,10 @@ class PageView(QAbstractScrollArea):
     annotation_committed = Signal(dict)      # A drawn annotation is finished; the main window writes it to the document
     annotation_moved = Signal(dict)          # Annotations were dragged: {page, xrefs, dx, dy}
     annotation_edit_requested = Signal(int, int)   # Request to edit a text box (page, xref)
+    field_value_committed = Signal(int, int, object)   # A form field was filled in: (page, xref, value)
+
+    FILL_FIELDS = ("text", "checkbox", "radio", "combobox", "listbox")   # kinds we can fill in
+    TAB_FIELDS = ("text", "combobox", "listbox")                         # kinds Tab moves between
 
     DRAW_TOOLS = ("pen", "rect", "line", "arrow", "textbox")
     MOVABLE_ANNOTS = ("Square", "Circle", "FreeText", "Line", "Ink", "PolyLine", "Polygon")
@@ -102,6 +107,17 @@ class PageView(QAbstractScrollArea):
         self._selecting = False
         self._sel_moved = False
 
+        # Text search (find)
+        self._matches = []            # [(page, [(fx0, fy0, fx1, fy1), ...]), ...] one rect per line
+        self._match_i = -1            # index of the current match, or -1
+
+        # Form fields (AcroForm)
+        self._has_form = False
+        self._fields_cache = {}       # page -> [field dict from Document.page_fields]
+        self._show_fields = True      # tint fillable fields
+        self._field_editor = None     # in-place editor widget while filling a field
+        self._editing = None          # (page, field dict) being edited
+
         # Existing annotations (for dragging / editing / deleting)
         self._annots_cache = {}       # page -> [(xref, type, fractional rect), ...]
         self._amove = None            # Annotation group currently being dragged
@@ -110,6 +126,8 @@ class PageView(QAbstractScrollArea):
 
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.horizontalScrollBar().valueChanged.connect(self.viewport().update)
+        self.horizontalScrollBar().valueChanged.connect(self._place_field_editor)
+        self.zoom_changed.connect(self._place_field_editor)
         document.changed.connect(self._on_document_changed)
         document.pages_rerendered.connect(self.refresh_pages)
 
@@ -154,6 +172,284 @@ class PageView(QAbstractScrollArea):
         y = self._tops[index] + max(0.0, min(1.0, fy)) * h - MARGIN
         self.verticalScrollBar().setValue(int(max(self._tops[index] - MARGIN / 2, y)))
         self._update_current()
+
+    # ---- Text search (find)
+    def set_search_matches(self, matches):
+        """Show `matches` (from Document.search) as highlights; jump to the first."""
+        self._matches = matches or []
+        self._match_i = 0 if self._matches else -1
+        if self._match_i >= 0:
+            self._scroll_to_match()
+        self.viewport().update()
+
+    def clear_search(self):
+        if self._matches or self._match_i >= 0:
+            self._matches = []
+            self._match_i = -1
+            self.viewport().update()
+
+    def match_count(self):
+        return len(self._matches)
+
+    def current_match_index(self):
+        return self._match_i
+
+    def goto_match(self, i):
+        """Make match `i` current (wraps around) and scroll it into view."""
+        if not self._matches:
+            return
+        self._match_i = i % len(self._matches)
+        self._scroll_to_match()
+        self.viewport().update()
+
+    def next_match(self):
+        self.goto_match(self._match_i + 1)
+
+    def prev_match(self):
+        self.goto_match(self._match_i - 1)
+
+    def _scroll_to_match(self):
+        page, rects = self._matches[self._match_i]
+        self.go_to_location(page, max(0.0, rects[0][1] - 0.12))   # a little context above
+        # When zoomed in, also bring the start of the hit into view horizontally
+        r = self.page_rect(page)
+        x0 = r.x() + rects[0][0] * r.width()
+        x1 = r.x() + rects[0][2] * r.width()
+        vw = self.viewport().width()
+        if x0 < 0 or x1 > vw:
+            hb = self.horizontalScrollBar()
+            hb.setValue(int(hb.value() + (x0 + x1) / 2 - vw / 2))
+
+    # ---- Form fields (fill in)
+    def set_show_fields(self, on: bool):
+        """Tint fillable form fields (like other PDF viewers do) so they are easy to find."""
+        self._show_fields = on
+        self.viewport().update()
+
+    def _fields(self, page):
+        if not self._has_form or page is None:
+            return []
+        fields = self._fields_cache.get(page)
+        if fields is None:
+            try:
+                fields = self.doc.page_fields(page)
+            except Exception:
+                fields = []
+            self._fields_cache[page] = fields
+        return fields
+
+    def _field_rect(self, page, field) -> QRectF:
+        r = self.page_rect(page)
+        x0, y0, x1, y1 = field["frac"]
+        return QRectF(r.x() + x0 * r.width(), r.y() + y0 * r.height(),
+                      (x1 - x0) * r.width(), (y1 - y0) * r.height())
+
+    def _field_at(self, page, pos: QPointF):
+        """The fillable (not read-only) form field under `pos` on `page`, or None."""
+        for f in self._fields(page):
+            if (f["kind"] in self.FILL_FIELDS and not f["readonly"]
+                    and self._field_rect(page, f).contains(pos)):
+                return f
+        return None
+
+    def _paint_fields(self, p: QPainter):
+        if not (self._has_form and self._show_fields):
+            return
+        first, last = self._visible_range()
+        editing = self._editing[1]["xref"] if self._editing else None
+        p.save()
+        p.setPen(QPen(QColor(47, 109, 246, 110), 1))
+        p.setBrush(QColor(47, 109, 246, 28))
+        for page in range(first, last + 1):
+            for f in self._fields(page):
+                if f["kind"] in self.FILL_FIELDS and not f["readonly"] and f["xref"] != editing:
+                    p.drawRect(self._field_rect(page, f))
+        p.restore()
+
+    def _field_click(self, pos: QPointF) -> bool:
+        """Handle a click on a form field (select tool). Returns True if one was hit."""
+        page = self._page_at(pos)
+        field = self._field_at(page, pos) if page is not None else None
+        if field is None:
+            return False
+        self.clear_selection()
+        self.clear_annot_selection()
+        kind = field["kind"]
+        if kind == "checkbox":
+            self.field_value_committed.emit(page, field["xref"], not field["checked"])
+        elif kind == "radio":
+            if not field["checked"]:
+                self.field_value_committed.emit(page, field["xref"], True)
+        else:
+            self._open_field_editor(page, field)
+        return True
+
+    def _open_field_editor(self, page, field):
+        """Show an in-place editor over a text / combo / list field."""
+        self._finish_field_edit(commit=True)
+        kind, value = field["kind"], field["value"]
+        current = "" if value in (None, False) else str(value)
+        vp = self.viewport()
+        if kind == "text":
+            if field["multiline"]:
+                ed = QPlainTextEdit(vp)
+                ed.setPlainText(current)
+                ed.moveCursor(QTextCursor.MoveOperation.End)
+            else:
+                ed = QLineEdit(vp)
+                ed.setText(current)
+                if field["maxlen"]:
+                    ed.setMaxLength(field["maxlen"])
+                if field["password"]:
+                    ed.setEchoMode(QLineEdit.EchoMode.Password)
+                ed.returnPressed.connect(lambda: self._finish_field_edit(commit=True))
+        elif kind == "combobox":
+            ed = QComboBox(vp)
+            ed.setEditable(field["editable"])
+            for export, label in field["options"]:
+                ed.addItem(label, export)
+            i = ed.findData(current) if current else -1
+            if i < 0 and current:
+                i = ed.findText(current)
+            ed.setCurrentIndex(i)
+            if i < 0 and field["editable"]:
+                ed.setEditText(current)
+            ed.activated.connect(lambda _i: self._finish_field_edit(commit=True))
+        else:                                               # listbox
+            ed = QListWidget(vp)
+            for export, label in field["options"]:
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, export)
+                ed.addItem(item)
+                if current and current in (export, label):
+                    ed.setCurrentItem(item)
+            ed.itemClicked.connect(lambda _it: self._finish_field_edit(commit=True))
+        self._field_editor, self._editing = ed, (page, field)
+        ed.installEventFilter(self)
+        self._place_field_editor()
+        ed.show()
+        ed.setFocus()
+        if kind == "combobox" and not field["editable"]:
+            QTimer.singleShot(0, ed.showPopup)         # open the list right away
+        self.viewport().update()
+
+    def _place_field_editor(self, *_):
+        """Keep the editor on top of its field (after scrolling / zooming / resizing)."""
+        ed = self._field_editor
+        if ed is None or self._editing is None:
+            return
+        page, field = self._editing
+        if page >= len(self._sizes):
+            return
+        rect = self._field_rect(page, field)
+        kind = field["kind"]
+        if field["fontsize"]:
+            px = field["fontsize"] * self._scale()
+        elif kind == "listbox" or field.get("multiline"):
+            px = 11 * self._scale()
+        else:                                       # auto size: fit the box height
+            px = rect.height() * 0.6
+        font = QFont(ed.font())
+        font.setPixelSize(max(8, round(px)))
+        ed.setFont(font)
+        geom = rect.toAlignedRect()
+        if kind in ("text", "combobox") and not field.get("multiline"):
+            geom.setHeight(max(geom.height(), round(font.pixelSize() * 1.7)))
+        ed.setGeometry(geom)
+
+    def _finish_field_edit(self, commit=True):
+        """Close the in-place editor; with `commit`, write a changed value to the document."""
+        ed = self._field_editor
+        if ed is None:
+            return
+        page, field = self._editing
+        self._field_editor, self._editing = None, None
+        old = "" if field["value"] in (None, False) else str(field["value"])
+        value = None
+        if commit:
+            kind = field["kind"]
+            if kind == "text":
+                value = ed.toPlainText() if isinstance(ed, QPlainTextEdit) else ed.text()
+            elif kind == "combobox":
+                i = ed.currentIndex()
+                if field["editable"] and (i < 0 or ed.currentText() != ed.itemText(i)):
+                    value = ed.currentText()
+                elif i >= 0:
+                    value = ed.itemData(i)
+            else:
+                item = ed.currentItem()
+                value = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if value is not None and str(value) == old:
+                value = None                         # unchanged: no undo step
+        ed.removeEventFilter(self)
+        ed.hide()
+        ed.deleteLater()
+        if self.isVisible():
+            self.setFocus()
+        self.viewport().update()
+        if value is not None:
+            self.field_value_committed.emit(page, field["xref"], value)
+
+    def _tab_from_field(self, step: int):
+        """Commit the open field and move to the next (step=1) / previous (-1) one."""
+        if self._editing is None:
+            return
+        page, field = self._editing
+        self._finish_field_edit(commit=True)
+        order = [(p, f["xref"]) for p in range(len(self._sizes)) for f in self._fields(p)
+                 if f["kind"] in self.TAB_FIELDS and not f["readonly"]]
+        if not order:
+            return
+        try:
+            i = order.index((page, field["xref"]))
+        except ValueError:
+            i = -1 if step > 0 else 0
+        target = order[(i + step) % len(order)]
+        QTimer.singleShot(0, lambda: self._open_field_by_xref(*target))
+
+    def _open_field_by_xref(self, page, xref):
+        field = next((f for f in self._fields(page) if f["xref"] == xref), None)
+        if field is None:
+            return
+        if not QRectF(self.viewport().rect()).contains(self._field_rect(page, field)):
+            self.go_to_location(page, max(0.0, field["frac"][1] - 0.15))
+        self._open_field_editor(page, field)
+
+    def eventFilter(self, obj, event):
+        # The scroll area also filters its own viewport / scroll bars (even during __init__)
+        if obj is not None and obj is getattr(self, "_field_editor", None):
+            t = event.type()
+            if t == QEvent.Type.KeyPress:
+                key = event.key()
+                if key == Qt.Key.Key_Escape:
+                    self._finish_field_edit(commit=False)
+                    return True
+                if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                    back = key == Qt.Key.Key_Backtab or bool(
+                        event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                    self._tab_from_field(-1 if back else 1)
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and isinstance(obj, QListWidget):
+                    self._finish_field_edit(commit=True)
+                    return True
+            elif t == QEvent.Type.FocusOut and event.reason() != Qt.FocusReason.PopupFocusReason:
+                # Decide once focus has settled: a combo box's popup also steals focus
+                QTimer.singleShot(0, self._commit_if_focus_left)
+        return super().eventFilter(obj, event)
+
+    def _commit_if_focus_left(self):
+        """Commit the open field if keyboard focus moved outside its editor (and popup)."""
+        ed = self._field_editor
+        if ed is None:
+            return
+        if isinstance(ed, QComboBox) and ed.view().isVisible():
+            return
+        w = QApplication.focusWidget()
+        while w is not None:
+            if w is ed:
+                return
+            w = w.parentWidget()
+        self._finish_field_edit(commit=True)
 
     def set_zoom(self, zoom=None, mode="custom", anchor_y=None):
         if anchor_y is None:
@@ -286,6 +582,10 @@ class PageView(QAbstractScrollArea):
         anchor = None if reset else self._capture_anchor(0)
         self._clear_cache()
         self._clear_annotation_state()
+        self.clear_search()          # match positions may be stale after an edit
+        self._finish_field_edit(commit=False)   # e.g. undo / a new file under the editor
+        self._fields_cache.clear()
+        self._has_form = self.doc.has_form
         self._crop_page, self._crop, self._drag = None, None, None
         n = self.doc.page_count
         if reset:
@@ -304,6 +604,7 @@ class PageView(QAbstractScrollArea):
 
     def _on_scrolled(self):
         self._update_current()
+        self._place_field_editor()
         self.viewport().update()
 
     def _update_current(self, force=False):
@@ -330,6 +631,7 @@ class PageView(QAbstractScrollArea):
         if self._zoom != old_zoom:
             self._render_delay = 150
             self.zoom_changed.emit(self._zoom)
+        self._place_field_editor()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:   # Command on macOS
@@ -401,6 +703,8 @@ class PageView(QAbstractScrollArea):
             if cached_key != key:
                 need.append(i)
 
+        self._paint_fields(p)
+        self._paint_matches(p)
         self._paint_selection(p)
         self._paint_sel_annot(p)
         self._paint_crop(p)
@@ -512,6 +816,7 @@ class PageView(QAbstractScrollArea):
         first, last = self._visible_range()
         for i in indices:
             self._annots_cache.pop(i, None)
+            self._fields_cache.pop(i, None)
             if 0 <= i < len(self._sizes) and first <= i <= last:
                 self._store(i, key, self._render_page_pix(i, key))
             else:
@@ -628,8 +933,11 @@ class PageView(QAbstractScrollArea):
         return C.CrossCursor
 
     def mousePressEvent(self, event):
+        self._finish_field_edit(commit=True)        # clicking elsewhere commits an open field
         if event.button() == Qt.MouseButton.LeftButton and self.doc.is_open:
             if not self._crop_mode and self._tool == "select":
+                if self._field_click(event.position()):
+                    return
                 self._sel_press(event.position(), event.modifiers())
                 return
             if not self._crop_mode and self._tool in self.DRAW_TOOLS:
@@ -775,6 +1083,7 @@ class PageView(QAbstractScrollArea):
         """Switch the current tool: 'select' or one of DRAW_TOOLS."""
         if name != "select" and self._crop_mode:
             return
+        self._finish_field_edit(commit=True)
         self._tool = name
         self._anno = None
         self.clear_annot_selection()
@@ -996,6 +1305,11 @@ class PageView(QAbstractScrollArea):
             return
         if not self._selecting or self._sel_page is None:
             page = self._page_at(pos)                 # Hover feedback
+            field = self._field_at(page, pos) if page is not None else None
+            if field is not None:
+                self.viewport().setCursor(Qt.CursorShape.IBeamCursor if field["kind"] == "text"
+                                          else Qt.CursorShape.PointingHandCursor)
+                return
             hit = self._annot_at(page, pos, movable_only=False) if page is not None else None
             if hit is None:
                 self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
@@ -1176,6 +1490,27 @@ class PageView(QAbstractScrollArea):
     def _frac_to_view(self, page, fx, fy):
         r = self.page_rect(page)
         return QPointF(r.x() + fx * r.width(), r.y() + fy * r.height())
+
+    def _paint_matches(self, p: QPainter):
+        """Highlight search hits: all in soft yellow, the current one stronger with an outline."""
+        if not self._matches:
+            return
+        first, last = self._visible_range()
+        p.save()
+        for idx, (page, rects) in enumerate(self._matches):
+            if page < first or page > last:
+                continue
+            r = self.page_rect(page)
+            if idx == self._match_i:
+                p.setPen(QPen(QColor(230, 140, 0), 1.5))
+                p.setBrush(QColor(255, 165, 0, 130))
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(255, 230, 0, 90))
+            for fx0, fy0, fx1, fy1 in rects:             # a hit across lines: one box per line
+                p.drawRect(QRectF(r.x() + fx0 * r.width(), r.y() + fy0 * r.height(),
+                                  (fx1 - fx0) * r.width(), (fy1 - fy0) * r.height()))
+        p.restore()
 
     def _paint_selection(self, p: QPainter):
         rects = self._selected_line_rects()

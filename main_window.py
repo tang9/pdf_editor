@@ -6,16 +6,16 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
-from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter
 from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox, QFileDialog,
-                               QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QSizePolicy, QSpinBox, QSplitter, QStyle,
-                               QToolBar, QToolButton, QWidget)
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+                               QMenu, QMessageBox, QSizePolicy, QSpinBox, QSplitter, QStyle,
+                               QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from dialogs import (CropScopeDialog, ImagesDialog, InsertBlankDialog,
-                     InsertFileDialog, MergeDialog, PageRangeDialog, PrintDialog,
-                     ScanDialog)
+                     InsertFileDialog, MergeDialog, OcrDialog, PageRangeDialog,
+                     PrintDialog, ScanDialog)
 from document import (CONVERTIBLE_EXTS, IMAGE_EXTS, PT_PER_MM, OperationCancelled,
                       PdfDocument, file_kind)
 import icons
@@ -41,6 +41,67 @@ def busy():
         QApplication.restoreOverrideCursor()
 
 
+class FindBar(QWidget):
+    """A slim search bar shown above the page view (Ctrl+F)."""
+    search = Signal(str)        # query changed
+    go_next = Signal()
+    go_prev = Signal()
+    closed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAutoFillBackground(True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(6)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("Find in document")
+        self.edit.setClearButtonEnabled(True)
+        self.count = QLabel("")
+        self.count.setStyleSheet("color: gray;")
+        self.btn_prev = QToolButton(); self.btn_prev.setText("‹"); self.btn_prev.setToolTip("Previous (Shift+Enter)")
+        self.btn_next = QToolButton(); self.btn_next.setText("›"); self.btn_next.setToolTip("Next (Enter)")
+        self.btn_close = QToolButton(); self.btn_close.setText("✕"); self.btn_close.setToolTip("Close (Esc)")
+        for w in (self.edit, self.count, self.btn_prev, self.btn_next, self.btn_close):
+            lay.addWidget(w, 1 if w is self.edit else 0)
+
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(180)
+        self._debounce.timeout.connect(lambda: self.search.emit(self.edit.text()))
+        self.edit.textChanged.connect(lambda _: self._debounce.start())
+        self.edit.returnPressed.connect(self._on_return)
+        self.btn_next.clicked.connect(self.go_next)
+        self.btn_prev.clicked.connect(self.go_prev)
+        self.btn_close.clicked.connect(self.closed)
+        self.hide()
+
+    def _on_return(self):
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.go_prev.emit()
+        else:
+            self.go_next.emit()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.closed.emit()
+        else:
+            super().keyPressEvent(e)
+
+    def open_bar(self):
+        self.show()
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def set_count(self, current, total):
+        if not self.edit.text():
+            self.count.setText("")
+        elif total == 0:
+            self.count.setText("No results")
+        else:
+            self.count.setText(f"{current + 1} / {total}")
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -50,9 +111,22 @@ class MainWindow(QMainWindow):
         self.thumbs = ThumbnailPanel(self.document, self.view)
         self.sidebar = Sidebar(self.thumbs, self.document)
 
+        # The view with a (hidden) find bar stacked above it
+        self.find_bar = FindBar()
+        view_pane = QWidget()
+        vlay = QVBoxLayout(view_pane)
+        vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(0)
+        vlay.addWidget(self.find_bar)
+        vlay.addWidget(self.view)
+        self.find_bar.search.connect(self._find_run)
+        self.find_bar.go_next.connect(self._find_next)
+        self.find_bar.go_prev.connect(self._find_prev)
+        self.find_bar.closed.connect(self._close_find)
+
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.sidebar)
-        self.splitter.addWidget(self.view)
+        self.splitter.addWidget(view_pane)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setCollapsible(1, False)
         self.splitter.setHandleWidth(1)
@@ -140,12 +214,16 @@ class MainWindow(QMainWindow):
         self.act_print = self._act("Print…", self.print_document, K.Print)
         self.act_flatten_pdf = self._act("Flatten PDF…", self.flatten_pdf)
         self.act_scan = self._act("Export as scanned PDF…", self.export_scanned)
+        self.act_ocr = self._act("Make searchable (OCR)…", self.make_searchable)
         self.act_close = self._act("Close window", self.close, K.Close)
         self.act_quit = self._act("Quit", QApplication.closeAllWindows, "Ctrl+Q")
 
         self.act_undo = self._act("Undo", self.undo, K.Undo)
         self.act_redo = self._act("Redo", self.redo, K.Redo)
         self.act_select_all = self._act("Select all pages", self.select_all_pages)
+        self.act_find = self._act("Find…", self.toggle_find, K.Find)
+        self.act_find_next = self._act("Find next", self._find_next, K.FindNext)
+        self.act_find_prev = self._act("Find previous", self._find_prev, K.FindPrevious)
 
         self.act_zoom_in = self._act("Zoom in", self.view.zoom_in, K.ZoomIn)
         self.act_zoom_out = self._act("Zoom out", self.view.zoom_out, K.ZoomOut)
@@ -161,6 +239,8 @@ class MainWindow(QMainWindow):
         self.act_first = self._act("First page", lambda: self.view.go_to_page(0))
         self.act_last = self._act("Last page", lambda: self.view.go_to_page(self.document.page_count - 1))
         self.act_thumbs = self._act("Sidebar", None, "F4", checkable=True)
+        self.act_show_fields = self._act("Highlight form fields", self._toggle_show_fields, checkable=True)
+        self.act_show_fields.setChecked(self.settings.value("show_fields", True, type=bool))
         self.act_thumbs.setChecked(True)
         self.act_thumbs.toggled.connect(self.sidebar.setVisible)
 
@@ -252,7 +332,8 @@ class MainWindow(QMainWindow):
             self.act_rotate_left, self.act_rotate_right, self.act_delete, self.act_insert_blank,
             self.act_insert_file, self.act_insert_images, self.act_crop, self.act_reset_crop,
             self.act_anno_color, self.act_del_annot, self.act_del_annots, self.act_flatten_pdf,
-            self.act_scan, *self._tool_actions,
+            self.act_scan, self.act_ocr, self.act_find, self.act_find_next, self.act_find_prev,
+            *self._tool_actions,
         ]
 
     def _build_menus(self):
@@ -269,6 +350,7 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_extract)
         m.addAction(self.act_flatten_pdf)
         m.addAction(self.act_scan)
+        m.addAction(self.act_ocr)
         m.addSeparator()
         m.addAction(self.act_print)
         m.addSeparator()
@@ -281,6 +363,10 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.act_copy)
         m.addAction(self.act_select_all)
+        m.addSeparator()
+        m.addAction(self.act_find)
+        m.addAction(self.act_find_next)
+        m.addAction(self.act_find_prev)
 
         m = mb.addMenu("View")
         for a in (self.act_zoom_in, self.act_zoom_out, self.act_actual,
@@ -291,6 +377,7 @@ class MainWindow(QMainWindow):
             m.addAction(a)
         m.addSeparator()
         m.addAction(self.act_thumbs)
+        m.addAction(self.act_show_fields)
         bg = m.addMenu("Reading background")
         for a in (self.act_bg_normal, self.act_bg_sepia, self.act_bg_green, self.act_bg_dark):
             bg.addAction(a)
@@ -479,8 +566,10 @@ class MainWindow(QMainWindow):
         self.view.annotation_committed.connect(self._on_annotation_committed)
         self.view.annotation_moved.connect(self._on_annotation_moved)
         self.view.annotation_edit_requested.connect(self._on_annotation_edit_requested)
+        self.view.field_value_committed.connect(self._on_field_committed)
         self.view.set_draw_color(self._anno_color)
         self.view.set_draw_width(2.0)
+        self.view.set_show_fields(self.act_show_fields.isChecked())
         self.thumbs.page_clicked.connect(self.view.go_to_page)
         self.thumbs.reorder_requested.connect(self._reorder)
         self.thumbs.customContextMenuRequested.connect(self._thumb_context_menu)
@@ -550,6 +639,34 @@ class MainWindow(QMainWindow):
                 self._on_zoom(self.view.zoom)
 
     # ============================================================ Helpers
+    # ---- Find / search
+    def toggle_find(self):
+        if not self.document.is_open:
+            return
+        self.find_bar.open_bar()
+        if self.find_bar.edit.text():
+            self._find_run(self.find_bar.edit.text())
+
+    def _find_run(self, text):
+        matches = self.document.search(text) if text else []
+        self.view.set_search_matches(matches)
+        self.find_bar.set_count(self.view.current_match_index(), self.view.match_count())
+
+    def _find_next(self):
+        if self.view.match_count():
+            self.view.next_match()
+            self.find_bar.set_count(self.view.current_match_index(), self.view.match_count())
+
+    def _find_prev(self):
+        if self.view.match_count():
+            self.view.prev_match()
+            self.find_bar.set_count(self.view.current_match_index(), self.view.match_count())
+
+    def _close_find(self):
+        self.find_bar.hide()
+        self.view.clear_search()
+        self.view.setFocus()
+
     def _run(self, fn, *args):
         """Run an operation that may fail, showing a dialog on error. Returns (ok, result)."""
         try:
@@ -629,6 +746,9 @@ class MainWindow(QMainWindow):
                 self._add_recent(path)
             else:
                 self.statusBar().showMessage("Converted to PDF; choose a location when saving.", 5000)
+            if self.document.has_form:
+                self.statusBar().showMessage("This PDF has form fields: click a field to fill it in "
+                                             "(Tab moves to the next one).", 8000)
 
     def images_to_pdf(self, paths=None):
         if not self._maybe_save():
@@ -714,6 +834,18 @@ class MainWindow(QMainWindow):
         pages = dlg.pages()
         if pages is None:
             pages = list(range(self.document.page_count))
+        widgets = False
+        if self.document.has_form:
+            B = QMessageBox.StandardButton
+            ans = QMessageBox.question(
+                self, "Flatten PDF",
+                "This PDF has form fields. Flatten them too?\n\n"
+                "Yes: the filled-in values become a fixed part of the page (no longer editable).\n"
+                "No: keep the form fields fillable.",
+                B.Yes | B.No | B.Cancel, B.Yes)
+            if ans == B.Cancel:
+                return
+            widgets = ans == B.Yes
         stem = os.path.splitext(self.document.display_name)[0]
         default = os.path.join(self._last_dir(), f"{stem}_flattened.pdf")
         path, _ = QFileDialog.getSaveFileName(self, "Save flattened PDF", default, "PDF files (*.pdf)")
@@ -721,7 +853,7 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
-        ok, _ = self._run(self.document.export_flattened, pages, path)
+        ok, _ = self._run(self.document.export_flattened, pages, path, widgets)
         if ok:
             self._remember_dir(path)
             self.statusBar().showMessage(f"Flattened {len(pages)} page(s) to {path}", 5000)
@@ -748,6 +880,46 @@ class MainWindow(QMainWindow):
             self._remember_dir(path)
             self.statusBar().showMessage(f"Saved scanned PDF ({len(pages)} page(s)) to {path}", 5000)
             self._open_in_new_window(path)
+
+    def make_searchable(self):
+        """OCR the chosen pages into a new, searchable PDF and open it."""
+        if not self.document.is_open:
+            return
+        import resources
+        languages = resources.ocr_languages()
+        if not languages:
+            QMessageBox.information(
+                self, APP_NAME,
+                "OCR language data was not found.\n\n"
+                "Run  python tools/get_tessdata.py  in the project folder to download it "
+                "(it is bundled automatically in the built app).")
+            return
+        dlg = OcrDialog(self, self.document.page_count, languages)
+        if not dlg.exec():
+            return
+        pages = dlg.pages()
+        if not pages:
+            return
+        stem = os.path.splitext(self.document.display_name)[0]
+        default = os.path.join(self._last_dir(), f"{stem}_ocr.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "Save searchable PDF", default, "PDF files (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        self.statusBar().showMessage(f"Running OCR on {len(pages)} page(s)…")
+        QApplication.processEvents()
+        ok, done = self._run(self.document.export_searchable, pages, path, dlg.language())
+        if ok:
+            self._remember_dir(path)
+            kept = len(pages) - done
+            msg = f"OCR'd {done} page(s)"
+            if kept:
+                msg += f", kept {kept} page(s) that already had text"
+            self.statusBar().showMessage(f"{msg}. Saved to {path}", 8000)
+            self._open_in_new_window(path)
+        else:
+            self.statusBar().clearMessage()
 
     def _open_in_new_window(self, path):
         """Open `path` in a new window of this application (leaves the current one as is)."""
@@ -1113,6 +1285,14 @@ class MainWindow(QMainWindow):
 
     def _sync_exit_tool(self):
         self.act_exit_tool.setEnabled(self.view.tool != "select")
+
+    def _on_field_committed(self, page, xref, value):
+        self._run(self.document.set_field_value, page, xref, value)
+
+    def _toggle_show_fields(self):
+        on = self.act_show_fields.isChecked()
+        self.settings.setValue("show_fields", on)
+        self.view.set_show_fields(on)
 
     def _on_annotation_committed(self, data):
         kind = data["kind"]

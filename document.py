@@ -10,8 +10,10 @@ the cost is extra memory for large files, so the number of undo steps is capped.
 """
 from __future__ import annotations
 
+import itertools
 import os
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QBuffer, QIODevice, QObject, QRect, Signal
@@ -36,6 +38,33 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
 
 PT_PER_MM = 72 / 25.4
 PAPER_SIZES = {"A4": (595.28, 841.89), "Letter": (612.0, 792.0)}
+
+
+def _cjk_language(text: str):
+    """Language tag for CJK text, used so MuPDF picks the right fallback font when it draws
+    a form field: Korean / Japanese / Chinese (Simplified), or None for other scripts."""
+    if any("가" <= c <= "힯" or "ᄀ" <= c <= "ᇿ" for c in text):
+        return "ko"
+    if any("぀" <= c <= "ヿ" for c in text):
+        return "ja"
+    if any("一" <= c <= "鿿" or "㐀" <= c <= "䶿" or "　" <= c <= "〿"
+           or "＀" <= c <= "￯" for c in text):
+        return "zh-CN"
+    return None
+
+
+def _is_cjk(c: str) -> bool:
+    """Chinese / Japanese / Korean character or full-width CJK punctuation."""
+    o = ord(c)
+    return (0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF
+            or 0xFE30 <= o <= 0xFE4F or 0xFF00 <= o <= 0xFF60 or 0xFFE0 <= o <= 0xFFE6
+            or 0x1100 <= o <= 0x11FF or 0x20000 <= o <= 0x2FA1F)
+
+
+def _pdf_text(s: str) -> str:
+    """Escape a string for a PDF content-stream literal (WinAnsi; unmappable -> '?')."""
+    s = s.encode("cp1252", "replace").decode("cp1252")
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def file_kind(path: str):
@@ -162,6 +191,7 @@ class PdfDocument(QObject):
         self._next_id = 1
         self._bg_tint = None       # QColor to multiply over the page (eye-comfort), or None
         self._bg_invert = False    # invert colors (night mode)
+        self._search_cache = {}    # page -> normalized text index for CJK search
 
     def set_bg_mode(self, mode: str):
         """Reading background mode: 'normal', 'sepia', 'green', or 'dark' (inverted)."""
@@ -374,6 +404,7 @@ class PdfDocument(QObject):
             self._notify()
         else:
             self.sizes = [(p.rect.width, p.rect.height) for p in self.doc]
+            self._search_cache.clear()
             self.pages_rerendered.emit(rerender)
             self.status_changed.emit()
         return result
@@ -400,6 +431,7 @@ class PdfDocument(QObject):
 
     def _notify(self, reset=False):
         self.sizes = [(p.rect.width, p.rect.height) for p in self.doc] if self.doc else []
+        self._search_cache.clear()
         self.changed.emit(reset)
         self.status_changed.emit()
 
@@ -482,6 +514,107 @@ class PdfDocument(QObject):
         self._modify("Restore original page size", op)
 
     # ------------------------------------------------------------ Text / annotations
+    def search(self, query: str):
+        """Find every occurrence of `query` across the document (case-insensitive).
+
+        Returns [(page_index, [(fx0, fy0, fx1, fy1), ...]), ...]: one entry per hit, with one
+        rect per line it covers, as fractions of the page (0-1), in page then reading order.
+        Only the real text layer is searched - image-only (scanned) pages yield nothing.
+
+        Queries containing CJK characters use our own character-level matching, which
+        ignores spaces and line breaks next to CJK characters (Chinese is written without
+        spaces, so a phrase split over two lines - or OCR text with stray gaps - still
+        matches) and unifies full-width / half-width forms. Other queries use MuPDF's
+        native search.
+        """
+        if not query or not self.is_open:
+            return []
+        cjk = any(_is_cjk(c) for c in query)
+        needle = self._normalize_for_search([(c, None) for c in query])[0] if cjk else query
+        if not needle.strip():
+            return []
+        out = []
+        for i in range(self.page_count):
+            if cjk:
+                out.extend((i, rects) for rects in self._search_page_chars(i, needle))
+                continue
+            page = self.doc[i]
+            r = page.rect
+            w = r.width or 1
+            h = r.height or 1
+            try:
+                hits = page.search_for(query)
+            except Exception:
+                hits = []
+            for m in hits:
+                out.append((i, [((m.x0 - r.x0) / w, (m.y0 - r.y0) / h,
+                                 (m.x1 - r.x0) / w, (m.y1 - r.y0) / h)]))
+        return out
+
+    @staticmethod
+    def _normalize_for_search(items):
+        """[(char, ref)] -> (text, refs): NFKC (full-width -> half-width) and lower case,
+        whitespace runs collapsed to one space, and spaces next to CJK characters dropped.
+        refs[k] is the ref of the source character behind text[k] (None for a space)."""
+        chars, refs = [], []
+        for c, ref in items:
+            for ch in unicodedata.normalize("NFKC", c).lower():
+                if ch.isspace():
+                    if chars and chars[-1] != " ":
+                        chars.append(" ")
+                        refs.append(None)
+                else:
+                    chars.append(ch)
+                    refs.append(ref)
+        text, out_refs = [], []
+        for k, ch in enumerate(chars):
+            if ch == " ":
+                prev = chars[k - 1] if k > 0 else ""
+                nxt = chars[k + 1] if k + 1 < len(chars) else ""
+                if not nxt or _is_cjk(prev) or _is_cjk(nxt):
+                    continue
+            text.append(ch)
+            out_refs.append(refs[k])
+        return "".join(text), out_refs
+
+    def _search_index(self, index: int):
+        """Normalized text of page `index` for CJK search, with a map back to characters."""
+        cached = self._search_cache.get(index)
+        if cached is None:
+            chars = self.page_chars(index)
+            items, line = [], None
+            for k, ch in enumerate(chars):
+                key = (ch[5], ch[6])
+                if line is not None and key != line:
+                    items.append((" ", None))            # a line break separates like a space
+                line = key
+                items.append((ch[4], k))
+            text, refs = self._normalize_for_search(items)
+            cached = (text, refs, chars)
+            self._search_cache[index] = cached
+        return cached
+
+    def _search_page_chars(self, index: int, needle: str):
+        """All hits of the (normalized) `needle` on page `index`: [[rect per line], ...]."""
+        text, refs, chars = self._search_index(index)
+        hits, start = [], 0
+        while True:
+            pos = text.find(needle, start)
+            if pos < 0:
+                break
+            start = pos + len(needle)
+            lines = {}                                   # (block, line) -> merged rect
+            for ref in refs[pos:pos + len(needle)]:
+                if ref is None:
+                    continue
+                x0, y0, x1, y1, _c, b, ln = chars[ref]
+                m = lines.get((b, ln))
+                lines[(b, ln)] = ((min(m[0], x0), min(m[1], y0), max(m[2], x1), max(m[3], y1))
+                                  if m else (x0, y0, x1, y1))
+            if lines:
+                hits.append(list(lines.values()))
+        return hits
+
     def page_words(self, index: int):
         """Return the words on page `index`, coordinates as fractions of the page (0-1).
 
@@ -605,6 +738,27 @@ class PdfDocument(QObject):
         self._modify("Arrow" if arrow else "Line", op, rerender=[index])
 
     @staticmethod
+    def _text_width(line: str, fontsize: float) -> float:
+        """Width of one line as MuPDF draws a text box: Latin runs in Helvetica, CJK characters
+        in a CJK font (one em each). Measuring everything with Helvetica made Chinese boxes
+        far too narrow, so the text wrapped and was cut off."""
+        pm = mupdf()
+        width, run = 0.0, []
+        for c in line + "\0":
+            if c != "\0" and not _is_cjk(c):
+                run.append(c)
+                continue
+            if run:
+                try:
+                    width += pm.get_text_length("".join(run), fontname="helv", fontsize=fontsize)
+                except Exception:
+                    width += fontsize * 0.55 * len(run)
+                run = []
+            if c != "\0":
+                width += fontsize                     # full-width CJK glyph
+        return width * 1.04                           # small slack for font differences
+
+    @staticmethod
     def _fit_textbox_rect(page, frac, text, fontsize):
         """Build a FreeText rectangle that fits the text, anchored at the top-left of `frac`."""
         pm = mupdf()
@@ -612,11 +766,7 @@ class PdfDocument(QObject):
         x0 = r.x0 + frac[0] * r.width
         y0 = r.y0 + frac[1] * r.height
         lines = text.split("\n") or [""]
-        try:
-            widths = [pm.get_text_length(ln or " ", fontname="helv", fontsize=fontsize)
-                      for ln in lines]
-        except Exception:
-            widths = [fontsize * 0.5 * max(1, len(ln)) for ln in lines]
+        widths = [PdfDocument._text_width(ln or " ", fontsize) for ln in lines]
         pad_x, pad_y = fontsize * 0.25, fontsize * 0.12
         w = max(widths) + 2 * pad_x
         h = len(lines) * fontsize * 1.16 + 2 * pad_y
@@ -629,7 +779,7 @@ class PdfDocument(QObject):
             page = doc[index]
             rect = self._fit_textbox_rect(page, frac, text, fontsize)
             annot = page.add_freetext_annot(rect, text, fontsize=fontsize, text_color=color)
-            annot.update()
+            self._update_with_lang(doc, annot, text)
         self._modify("Text box", op, rerender=[index])
 
     def delete_annotation(self, index: int, xref: int):
@@ -650,7 +800,7 @@ class PdfDocument(QObject):
         work = pm.open()
         try:
             work.insert_pdf(self.doc)
-            work.bake(annots=True, widgets=False)   # make annotations part of content (vector)
+            work.bake(annots=True, widgets=True)    # annotations + filled form fields become content (vector)
             if nup <= 1:
                 work.select(pages)
                 work.save(path, garbage=3, deflate=True)
@@ -979,15 +1129,52 @@ class PdfDocument(QObject):
         finally:
             out.close()
 
-    def export_flattened(self, pages, path: str):
+    def export_searchable(self, pages, path: str, language="eng", dpi=300):
+        """Save the given pages as a NEW, searchable PDF (OCR). The current document is
+        not changed.
+
+        Pages that already have a text layer are copied unchanged (so born-digital pages
+        keep their vector text). Image-only pages are rendered and OCR'd: each becomes the
+        page image with an invisible text layer on top, so it can be searched and copied.
+        Returns the number of pages that were OCR'd."""
+        import resources
+        tessdata = resources.tessdata_dir()
+        if not tessdata:
+            raise RuntimeError("OCR language data not found (tessdata folder is missing).")
+        pm = mupdf()
+        out = pm.open()
+        done = 0
+        try:
+            for i in pages:
+                page = self.doc[i]
+                if page.get_text("text").strip():
+                    out.insert_pdf(self.doc, from_page=i, to_page=i)   # already searchable
+                    continue
+                pix = page.get_pixmap(dpi=dpi)          # carries its dpi -> correct page size
+                if pix.alpha:
+                    pix = pm.Pixmap(pix, 0)             # OCR wants no alpha channel
+                data = pix.pdfocr_tobytes(language=language, tessdata=tessdata)
+                ocr = pm.open(stream=data, filetype="pdf")
+                try:
+                    out.insert_pdf(ocr)
+                finally:
+                    ocr.close()
+                done += 1
+            out.save(path, garbage=3, deflate=True)
+        finally:
+            out.close()
+        return done
+
+    def export_flattened(self, pages, path: str, widgets: bool = False):
         """Save the given pages as a NEW PDF with annotations baked into the page content
-        (flattened). The current document is not changed. Text/vector content is kept."""
+        (flattened). With `widgets`, filled-in form fields are baked in too (they stop being
+        editable). The current document is not changed. Text/vector content is kept."""
         pm = mupdf()
         out = pm.open()
         try:
             out.insert_pdf(self.doc)        # copies pages with their annotations
             out.select(pages)               # keep only the chosen pages, in that order
-            out.bake(annots=True, widgets=False)
+            out.bake(annots=True, widgets=widgets)
             out.save(path, garbage=3, deflate=True)
         finally:
             out.close()
@@ -1136,7 +1323,7 @@ class PdfDocument(QObject):
             rect = self._fit_textbox_rect(page, frac, text, fontsize)   # refit to the new text
             page.delete_annot(annot)
             na = page.add_freetext_annot(rect, text, fontsize=fontsize, text_color=color)
-            na.update()
+            self._update_with_lang(doc, na, text)
         self._modify("Edit text", op, rerender=[index])
 
     def set_textbox_fontsize(self, index: int, xref: int, fontsize: float):
@@ -1156,5 +1343,163 @@ class PdfDocument(QObject):
             rect = self._fit_textbox_rect(page, frac, text, fontsize)
             page.delete_annot(annot)
             na = page.add_freetext_annot(rect, text, fontsize=fontsize, text_color=color)
-            na.update()
+            self._update_with_lang(doc, na, text)
         self._modify("Change font size", op, rerender=[index])
+
+    # ------------------------------------------------------------ Form fields (AcroForm)
+    @property
+    def has_form(self):
+        return self.doc is not None and bool(self.doc.is_form_pdf)
+
+    @staticmethod
+    def _field_options(widget):
+        """Choice options as [(export value, label)]; items may be plain strings or pairs."""
+        out = []
+        for item in widget.choice_values or []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append((str(item[0]), str(item[1])))
+            else:
+                out.append((str(item), str(item)))
+        return out
+
+    def page_fields(self, index: int):
+        """Form fields on page `index`, as dicts with the rect in fractional display
+        coordinates (0-1, after rotation): xref, name, kind (text / checkbox / radio /
+        combobox / listbox / signature / button), frac, value, checked, options,
+        readonly, multiline, password, editable (combo accepts typed text), maxlen, fontsize."""
+        pm = mupdf()
+        kinds = {pm.PDF_WIDGET_TYPE_TEXT: "text", pm.PDF_WIDGET_TYPE_CHECKBOX: "checkbox",
+                 pm.PDF_WIDGET_TYPE_RADIOBUTTON: "radio", pm.PDF_WIDGET_TYPE_COMBOBOX: "combobox",
+                 pm.PDF_WIDGET_TYPE_LISTBOX: "listbox", pm.PDF_WIDGET_TYPE_SIGNATURE: "signature",
+                 pm.PDF_WIDGET_TYPE_BUTTON: "button"}
+        page = self.doc[index]
+        r = page.rect
+        w = r.width or 1
+        h = r.height or 1
+        out = []
+        for wd in page.widgets():
+            kind = kinds.get(wd.field_type, "other")
+            rr = wd.rect * page.rotation_matrix
+            rr.normalize()
+            flags = wd.field_flags or 0
+            value = wd.field_value
+            on = wd.on_state() if kind in ("checkbox", "radio") else None
+            out.append({
+                "xref": wd.xref,
+                "name": wd.field_name or "",
+                "kind": kind,
+                "frac": ((rr.x0 - r.x0) / w, (rr.y0 - r.y0) / h,
+                         (rr.x1 - r.x0) / w, (rr.y1 - r.y0) / h),
+                "value": value,
+                "checked": kind in ("checkbox", "radio") and value not in (None, False, "", "Off")
+                           and (on is None or str(value) == str(on) or value is True),
+                "options": self._field_options(wd),
+                "readonly": bool(flags & pm.PDF_FIELD_IS_READ_ONLY),
+                "multiline": kind == "text" and bool(flags & pm.PDF_TX_FIELD_IS_MULTILINE),
+                "password": kind == "text" and bool(flags & pm.PDF_TX_FIELD_IS_PASSWORD),
+                "editable": kind == "combobox" and bool(flags & pm.PDF_CH_FIELD_IS_EDIT),
+                "maxlen": wd.text_maxlen or 0,
+                "fontsize": wd.text_fontsize or 0,
+            })
+        return out
+
+    @staticmethod
+    def _update_with_lang(doc, obj, text):
+        """obj.update() for a widget or annotation, with the document language temporarily set
+        for CJK text: MuPDF picks its fallback font by language, and the default (Japanese)
+        font lacks many Simplified-Chinese characters. The PDF's own /Lang is restored afterwards."""
+        lang = _cjk_language(text) if isinstance(text, str) else None
+        if not lang:
+            obj.update()
+            return
+        pm = mupdf()
+        cat = doc.pdf_catalog()
+        kind, old = doc.xref_get_key(cat, "Lang")
+        doc.xref_set_key(cat, "Lang", pm.get_pdf_str(lang))
+        try:
+            obj.update()
+        finally:
+            if kind == "string":
+                doc.xref_set_key(cat, "Lang", pm.get_pdf_str(old))
+            elif kind == "null":
+                doc.xref_set_key(cat, "Lang", "null")
+            else:
+                doc.xref_set_key(cat, "Lang", old)
+
+    def _write_listbox_appearance(self, doc, widget, page):
+        """MuPDF leaves list boxes blank, so draw the options ourselves, with the selected
+        one highlighted (as other PDF viewers do). Options Helvetica cannot show (Chinese /
+        Japanese / Korean) are drawn with the standard, non-embedded CJK font - the same kind
+        MuPDF uses for text fields."""
+        kind, ref = doc.xref_get_key(widget.xref, "AP/N")
+        if kind != "xref":
+            return
+        x = int(ref.split()[0])
+        w, h = widget.rect.width, widget.rect.height
+        fs = widget.text_fontsize or 11
+        lh = fs * 1.2
+        value = widget.field_value
+        chosen = set(value) if isinstance(value, (list, tuple)) else {value}
+        options = self._field_options(widget)
+
+        def latin(s):
+            try:
+                s.encode("cp1252")
+                return True
+            except UnicodeEncodeError:
+                return False
+
+        cjk_ref = None
+        if not all(latin(label) for _, label in options):
+            lang = _cjk_language("".join(label for _, label in options))
+            builtin = {"ko": "korea", "ja": "japan"}.get(lang, "china-s")
+            cjk_ref = page.insert_font(fontname=builtin)     # Type0 font, UTF-16 encoding
+        ops = ["/Tx BMC", "q", f"1 1 {w - 2:.2f} {h - 2:.2f} re W n"]
+        top = h - 1
+        for export, label in options:
+            if top - lh < -lh / 2:
+                break
+            if export in chosen or label in chosen:
+                ops.append(f"0.6 0.75 0.85 rg 1 {top - lh:.2f} {w - 2:.2f} {lh:.2f} re f")
+            base = top - lh + (lh - fs) / 2 + fs * 0.22
+            # Latin runs in Helvetica, CJK runs in the CJK font (whose glyphs are 1 em wide)
+            xpos = 3.0
+            for is_cjk, grp in itertools.groupby(label, key=lambda c: not latin(c)):
+                run = "".join(grp)
+                if is_cjk and cjk_ref:
+                    ops.append(f"BT /CJK {fs:g} Tf 0 g {xpos:.2f} {base:.2f} Td "
+                               f"<{run.encode('utf-16-be').hex()}> Tj ET")
+                    xpos += fs * len(run)
+                else:
+                    ops.append(f"BT /Helv {fs:g} Tf 0 g {xpos:.2f} {base:.2f} Td "
+                               f"({_pdf_text(run)}) Tj ET")
+                    xpos += mupdf().get_text_length(run, fontname="helv", fontsize=fs)
+            top -= lh
+        ops += ["Q", "EMC"]
+        doc.update_stream(x, "\n".join(ops).encode("latin-1"))
+        fonts = ("/Helv<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
+                 + (f"/CJK {cjk_ref} 0 R" if cjk_ref else ""))
+        doc.xref_set_key(x, "Resources", f"<</Font<<{fonts}>>>>")
+
+    def set_field_value(self, index: int, xref: int, value):
+        """Fill in one form field: a string for text / combo / list fields, True / False for
+        check boxes, True to pick a radio button. Undoable like any other edit."""
+        pm = mupdf()
+
+        def op(doc):
+            page = doc[index]
+            wd = next((x for x in page.widgets() if x.xref == xref), None)
+            if wd is None:
+                raise ValueError("Form field not found.")
+            if (wd.field_flags or 0) & pm.PDF_FIELD_IS_READ_ONLY:
+                raise ValueError("This form field is read-only.")
+            if wd.field_type == pm.PDF_WIDGET_TYPE_CHECKBOX:
+                wd.field_value = bool(value)
+            elif wd.field_type == pm.PDF_WIDGET_TYPE_RADIOBUTTON:
+                wd.field_value = True          # picking one turns the others in the group off
+            else:
+                wd.field_value = "" if value is None else str(value)
+            self._update_with_lang(doc, wd, value)
+            if wd.field_type == pm.PDF_WIDGET_TYPE_LISTBOX:
+                self._write_listbox_appearance(doc, wd, page)
+        self._modify("Fill form field", op, rerender=[index])
