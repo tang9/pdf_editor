@@ -7,11 +7,28 @@ https://github.com/tesseract-ocr/tessdata_fast
 Usage:  python tools/get_tessdata.py [lang ...]     (default: eng chi_sim)
 """
 import os
+import shutil
+import ssl
+import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/{}.traineddata"
 DEFAULT_LANGS = ["eng", "chi_sim"]
+
+
+def download(url, dest):
+    """Fetch url to dest. Falls back to curl when Python lacks CA certificates
+    (common with python.org macOS installs that never ran 'Install Certificates')."""
+    try:
+        urllib.request.urlretrieve(url, dest)
+        return
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLError) or not shutil.which("curl"):
+            raise
+        print("  Python has no CA certificates; retrying with curl ...")
+    subprocess.run(["curl", "-fL", "--retry", "2", "-o", dest, url], check=True)
 
 
 def main(langs):
@@ -26,7 +43,7 @@ def main(langs):
         url = URL.format(lang)
         print(f"{lang}: downloading {url} ...")
         tmp = path + ".part"
-        urllib.request.urlretrieve(url, tmp)
+        download(url, tmp)
         os.replace(tmp, path)
         print(f"{lang}: {os.path.getsize(path) / 1e6:.1f} MB")
     print(f"OCR language data in {dest}")
