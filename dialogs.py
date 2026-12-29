@@ -106,6 +106,69 @@ class InsertBlankDialog(QDialog):
 
 # ---------------------------------------------------------------- Insert from file
 
+class LinkDialog(QDialog):
+    """Choose where a link points: a web address (or e-mail) or a page in this document."""
+
+    def __init__(self, parent, page_count: int, current: int, link=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Link" if link else "Add Link")
+        self.setMinimumWidth(420)
+        self.web = QRadioButton("Web address:")
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://example.com  or  name@example.com")
+        self.goto = QRadioButton("Page in this document:")
+        self.page = QSpinBox()
+        self.page.setRange(1, max(1, page_count))
+        self.page.setValue(current + 1)
+        self.page.setSuffix(f" / {page_count}")
+
+        if link and link.get("kind") == "goto":
+            self.goto.setChecked(True)
+            self.page.setValue(link["page"] + 1)
+        else:
+            self.web.setChecked(True)
+            if link and link.get("kind") == "uri":
+                self.url.setText(link["uri"])
+
+        def sync():
+            self.url.setEnabled(self.web.isChecked())
+            self.page.setEnabled(self.goto.isChecked())
+            self._ok.setEnabled(self.goto.isChecked() or bool(self.url.text().strip()))
+
+        grid = QFormLayout()
+        grid.addRow(self.web, self.url)
+        grid.addRow(self.goto, self.page)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(grid)
+        layout.addWidget(buttons)
+        self.web.toggled.connect(sync)
+        self.url.textChanged.connect(sync)
+        self.url.textChanged.connect(lambda: self.web.setChecked(True) if self.url.hasFocus() else None)
+        sync()
+        (self.url if self.web.isChecked() else self.page).setFocus()
+
+    @staticmethod
+    def normalize_url(text: str) -> str:
+        """Add a scheme when the user typed a bare address ("example.com", "a@b.com")."""
+        text = text.strip()
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", text):
+            return text
+        if re.match(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$", text):
+            return "mailto:" + text
+        return "https://" + text
+
+    def target(self):
+        """{"uri": str} or {"page": int (0-based)}."""
+        if self.goto.isChecked():
+            return {"page": self.page.value() - 1}
+        return {"uri": self.normalize_url(self.url.text())}
+
+
 class InsertFileDialog(QDialog):
     def __init__(self, parent, filename: str, src_count: int, current: int, page_count: int):
         super().__init__(parent)

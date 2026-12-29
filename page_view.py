@@ -23,7 +23,7 @@ from collections import OrderedDict
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF, QTextCursor
 from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QComboBox, QFrame, QLineEdit,
-                               QListWidget, QListWidgetItem, QPlainTextEdit)
+                               QListWidget, QListWidgetItem, QPlainTextEdit, QToolTip)
 
 import icons
 import theme
@@ -53,6 +53,7 @@ class PageView(QAbstractScrollArea):
     annotation_moved = Signal(dict)          # Annotations were dragged: {page, xrefs, dx, dy}
     annotation_edit_requested = Signal(int, int)   # Request to edit a text box (page, xref)
     field_value_committed = Signal(int, int, object)   # A form field was filled in: (page, xref, value)
+    link_activated = Signal(dict)            # A link was clicked (link dict from Document.page_links)
 
     FILL_FIELDS = ("text", "checkbox", "radio", "combobox", "listbox")   # kinds we can fill in
     TAB_FIELDS = ("text", "combobox", "listbox")                         # kinds Tab moves between
@@ -123,6 +124,11 @@ class PageView(QAbstractScrollArea):
         self._amove = None            # Annotation group currently being dragged
         self._sel_annots = []         # Selected annotations [(page, xref, frac rect, type)], all on one page
         self._marquee = None          # Rubber-band selection box in progress
+
+        # Hyperlinks
+        self._links_cache = {}        # page -> [link dict from Document.page_links]
+        self._hover_link = None       # (page, link) under the mouse, for the hover outline
+        self._press_link = None       # (page, link, press position) for click-to-follow
 
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.horizontalScrollBar().valueChanged.connect(self.viewport().update)
@@ -648,6 +654,8 @@ class PageView(QAbstractScrollArea):
                 event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
             self.set_zoom(self._zoom * (1 + event.value()), "custom", event.position().y())
             return True
+        if event.type() == QEvent.Type.Leave:
+            self._set_hover_link(None)
         return super().viewportEvent(event)
 
     def keyPressEvent(self, event):
@@ -704,6 +712,7 @@ class PageView(QAbstractScrollArea):
                 need.append(i)
 
         self._paint_fields(p)
+        self._paint_links(p)
         self._paint_matches(p)
         self._paint_selection(p)
         self._paint_sel_annot(p)
@@ -817,6 +826,7 @@ class PageView(QAbstractScrollArea):
         for i in indices:
             self._annots_cache.pop(i, None)
             self._fields_cache.pop(i, None)
+            self._links_cache.pop(i, None)
             if 0 <= i < len(self._sizes) and first <= i <= last:
                 self._store(i, key, self._render_page_pix(i, key))
             else:
@@ -938,10 +948,18 @@ class PageView(QAbstractScrollArea):
             if not self._crop_mode and self._tool == "select":
                 if self._field_click(event.position()):
                     return
+                self._press_link = None
+                if not event.modifiers() & self.ADDITIVE:
+                    hit = self.link_at(event.position())
+                    if hit is not None:
+                        self._press_link = (hit[0], hit[1], event.position())
                 self._sel_press(event.position(), event.modifiers())
                 return
             if not self._crop_mode and self._tool in self.DRAW_TOOLS:
                 self._draw_press(event.position())
+                return
+            if not self._crop_mode and self._tool == "link":
+                self._link_press(event.position())
                 return
         if not self._crop_mode or event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
@@ -969,6 +987,9 @@ class PageView(QAbstractScrollArea):
             return
         if not self._crop_mode and self._tool in self.DRAW_TOOLS:
             self._draw_move(event.position())
+            return
+        if not self._crop_mode and self._tool == "link":
+            self._link_move(event.position())
             return
         if not self._crop_mode:
             super().mouseMoveEvent(event)
@@ -1008,12 +1029,21 @@ class PageView(QAbstractScrollArea):
 
     def mouseReleaseEvent(self, event):
         if not self._crop_mode and event.button() == Qt.MouseButton.LeftButton:
+            link, self._press_link = self._press_link, None
             if self._tool == "select" and (self._selecting or self._amove is not None
-                                           or self._marquee is not None):
-                self._sel_release()
+                                           or self._marquee is not None or link is not None):
+                if self._selecting or self._amove is not None or self._marquee is not None:
+                    self._sel_release()
+                # A click (not a drag) on a link follows it
+                if link is not None and (event.position() - link[2]).manhattanLength() < 5:
+                    self.clear_selection()
+                    self.link_activated.emit(link[1])
                 return
             if self._tool in self.DRAW_TOOLS and self._anno is not None:
                 self._draw_release()
+                return
+            if self._tool == "link" and (self._selecting or self._anno is not None):
+                self._link_release()
                 return
         if self._crop_mode and self._drag is not None:
             self._drag = None
@@ -1037,6 +1067,11 @@ class PageView(QAbstractScrollArea):
                     self.annotation_edit_requested.emit(page, hit[0])   # Double-click to edit a text box
                     return
             self._sel_word_at(event.position())     # Double-click selects a word
+            return
+        if not self._crop_mode and self._tool == "link" and self.doc.is_open:
+            self._anno = None
+            self._sel_word_at(event.position())     # Double-click a word to link it
+            self._emit_link_selection()
             return
         super().mouseDoubleClickEvent(event)
 
@@ -1086,11 +1121,13 @@ class PageView(QAbstractScrollArea):
         self._finish_field_edit(commit=True)
         self._tool = name
         self._anno = None
+        self._set_hover_link(None)
         self.clear_annot_selection()
         if name != "select":
             self.clear_selection()
         cursors = {"select": Qt.CursorShape.IBeamCursor,
                    "textbox": Qt.CursorShape.IBeamCursor,
+                   "link": Qt.CursorShape.IBeamCursor,
                    "none": Qt.CursorShape.ArrowCursor}
         self.viewport().setCursor(cursors.get(name, Qt.CursorShape.CrossCursor))
         self.viewport().update()
@@ -1107,6 +1144,8 @@ class PageView(QAbstractScrollArea):
     def _clear_annotation_state(self):
         self._chars_cache.clear()
         self._annots_cache.clear()
+        self._links_cache.clear()
+        self._hover_link = self._press_link = None
         self._anno = None
         self._amove = None
         self._sel_annots = []
@@ -1161,6 +1200,89 @@ class PageView(QAbstractScrollArea):
         if hit is None:
             return None
         return page, hit[0], hit[1]
+
+    # ---- Hyperlinks
+    def _links(self, page):
+        if page is None:
+            return []
+        links = self._links_cache.get(page)
+        if links is None:
+            try:
+                links = self.doc.page_links(page)
+            except Exception:
+                links = []
+            self._links_cache[page] = links
+        return links
+
+    def _link_rect(self, page, link) -> QRectF:
+        r = self.page_rect(page)
+        x0, y0, x1, y1 = link["frac"]
+        return QRectF(r.x() + x0 * r.width(), r.y() + y0 * r.height(),
+                      (x1 - x0) * r.width(), (y1 - y0) * r.height())
+
+    def _link_at(self, page, pos: QPointF):
+        for link in reversed(self._links(page)):
+            if self._link_rect(page, link).contains(pos):
+                return link
+        return None
+
+    def link_at(self, pos: QPointF):
+        """The link at viewport point pos: (page, link dict), or None. Annotations on
+        top of a link win (they are what a click selects)."""
+        page = self._page_at(pos)
+        if page is None or self._annot_at(page, pos, movable_only=False) is not None:
+            return None
+        link = self._link_at(page, pos)
+        return (page, link) if link is not None else None
+
+    @staticmethod
+    def link_description(link):
+        if link["kind"] == "uri":
+            return link["uri"]
+        if link["kind"] == "goto":
+            return f"Go to page {link['page'] + 1}"
+        if link["kind"] == "file":
+            return f"Open file: {link['file']}"
+        return "Link"
+
+    def _set_hover_link(self, hover):
+        old = self._hover_link
+        same = (old is None and hover is None) or (
+            old is not None and hover is not None and old[0] == hover[0]
+            and old[1]["xref"] == hover[1]["xref"] and old[1]["frac"] == hover[1]["frac"])
+        if same:
+            return
+        self._hover_link = hover
+        if hover is None:
+            QToolTip.hideText()
+        else:
+            rect = self._link_rect(*hover).toAlignedRect()
+            QToolTip.showText(self.viewport().mapToGlobal(rect.bottomLeft()),
+                              self.link_description(hover[1]), self.viewport(), rect)
+        self.viewport().update()
+
+    def _paint_links(self, p: QPainter):
+        """Subtle outline under the hovered link (links themselves are invisible in most PDFs)."""
+        if self._hover_link is None or self._tool != "select":
+            return
+        page, link = self._hover_link
+        if not (0 <= page < len(self._tops)):
+            return
+        r = self._link_rect(page, link)
+        p.save()
+        p.setPen(QPen(QColor(47, 109, 246, 150), 1))
+        p.setBrush(QColor(47, 109, 246, 28))
+        p.drawRect(r.adjusted(-1, -1, 1, 1))
+        p.restore()
+
+    def current_location(self):
+        """(page, fy) of the top of the view; go_to_location(page, fy) returns here."""
+        if not self._tops:
+            return 0, None
+        y = self.verticalScrollBar().value() + MARGIN
+        i = max(0, min(len(self._tops) - 1, bisect_right(self._tops, y) - 1))
+        h = self._sizes[i][1] * self._scale() or 1
+        return i, max(0.0, min(1.0, (y - self._tops[i]) / h))
 
     # ---- Hit-testing existing annotations (for dragging / editing)
     def _annotations(self, page):
@@ -1307,11 +1429,16 @@ class PageView(QAbstractScrollArea):
             page = self._page_at(pos)                 # Hover feedback
             field = self._field_at(page, pos) if page is not None else None
             if field is not None:
+                self._set_hover_link(None)
                 self.viewport().setCursor(Qt.CursorShape.IBeamCursor if field["kind"] == "text"
                                           else Qt.CursorShape.PointingHandCursor)
                 return
             hit = self._annot_at(page, pos, movable_only=False) if page is not None else None
-            if hit is None:
+            link = self._link_at(page, pos) if page is not None and hit is None else None
+            self._set_hover_link((page, link) if link is not None else None)
+            if link is not None:
+                self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            elif hit is None:
                 self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
             elif hit[1] in self.MOVABLE_ANNOTS:
                 self.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
@@ -1427,6 +1554,58 @@ class PageView(QAbstractScrollArea):
             return None
         return self._sel_page, rects
 
+    # ---- Link tool: select text (or drag a box where there is no text) to link it
+    def _near_text(self, page, pos: QPointF):
+        """True when pos is on, or within about a line height of, a character."""
+        fx, fy = self._frac_at(page, pos)
+        for x0, y0, x1, y1, *_ in self._chars(page):
+            m = (y1 - y0) * 0.6
+            if x0 - m <= fx <= x1 + m and y0 - m <= fy <= y1 + m:
+                return True
+        return False
+
+    def _link_press(self, pos: QPointF):
+        page = self._page_at(pos)
+        self.clear_selection()
+        if page is None:
+            return
+        caret = self._char_caret(page, pos) if self._near_text(page, pos) else None
+        if caret is None:
+            self._draw_press(pos)                 # no text here: drag out a link area
+            return
+        self._sel_page = page
+        self._sel_anchor = caret
+        self._sel_range = (caret, caret)
+        self._selecting = True
+        self._sel_moved = False
+        self.viewport().update()
+
+    def _link_move(self, pos: QPointF):
+        if self._anno is not None:
+            self._draw_move(pos)
+        elif self._selecting:
+            self._sel_move(pos)
+        else:                                     # hover: I-beam over text, crosshair elsewhere
+            page = self._page_at(pos)
+            near = page is not None and self._near_text(page, pos)
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor if near
+                                      else Qt.CursorShape.CrossCursor)
+
+    def _link_release(self):
+        if self._anno is not None:
+            self._draw_release()
+            return
+        self._selecting = False
+        if self._sel_moved:
+            self._emit_link_selection()
+        else:
+            self.clear_selection()
+
+    def _emit_link_selection(self):
+        data = self.selection_quads()
+        if data:
+            self.annotation_committed.emit({"kind": "link", "page": data[0], "fracs": data[1]})
+
     # ---- Drawing annotations
     def _draw_press(self, pos: QPointF):
         page = self._page_at(pos)
@@ -1475,6 +1654,10 @@ class PageView(QAbstractScrollArea):
                 if abs(x1 - x0) > 0.004 or abs(y1 - y0) > 0.004:
                     payload = {"kind": "line", "page": page, "p1": (x0, y0), "p2": (x1, y1),
                                "color": color, "width": width, "arrow": self._tool == "arrow"}
+            elif self._tool == "link":
+                if abs(x1 - x0) > 0.004 and abs(y1 - y0) > 0.004:
+                    payload = {"kind": "link", "page": page,
+                               "fracs": [(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))]}
             elif self._tool == "textbox":
                 # Too small: use a default-sized text box
                 if abs(x1 - x0) < 0.06 or abs(y1 - y0) < 0.03:
@@ -1541,8 +1724,10 @@ class PageView(QAbstractScrollArea):
             b = self._frac_to_view(page, *self._anno["end"])
             if self._tool == "rect":
                 p.drawRect(QRectF(a, b))
-            elif self._tool == "textbox":
+            elif self._tool in ("textbox", "link"):
                 p.setPen(QPen(ACCENT, 1.2, Qt.PenStyle.DashLine))
+                if self._tool == "link":
+                    p.setBrush(QColor(47, 109, 246, 40))
                 p.drawRect(QRectF(a, b))
             else:
                 p.drawLine(a, b)

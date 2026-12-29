@@ -1207,6 +1207,93 @@ class PdfDocument(QObject):
                          (ar.x1 - r.x0) / w, (ar.y1 - r.y0) / h)))
         return out
 
+    # ---- Hyperlinks
+    def page_links(self, index: int):
+        """Links on page `index`, as dicts: xref, frac (display coords 0-1), kind
+        ("uri" / "goto" / "file" / "other"), uri, page (0-based target or None),
+        fy (vertical target position 0..1 or None), file (for "file")."""
+        pm = mupdf()
+        page = self.doc[index]
+        r = page.rect
+        w = r.width or 1
+        h = r.height or 1
+        n = self.doc.page_count
+        out = []
+        for lk in page.get_links():
+            fr = lk.get("from")
+            if fr is None:
+                continue
+            kind_id = lk.get("kind")
+            item = {"xref": lk.get("xref", 0), "kind": "other", "uri": "", "page": None,
+                    "fy": None, "file": "",
+                    "frac": ((fr.x0 - r.x0) / w, (fr.y0 - r.y0) / h,
+                             (fr.x1 - r.x0) / w, (fr.y1 - r.y0) / h)}
+            target = lk.get("page", -1)
+            if kind_id == pm.LINK_URI and lk.get("uri"):
+                item["kind"], item["uri"] = "uri", lk["uri"]
+            elif kind_id in (pm.LINK_GOTO, pm.LINK_NAMED) and isinstance(target, int) \
+                    and 0 <= target < n:
+                item["kind"], item["page"] = "goto", target
+                to = lk.get("to")
+                if to is not None:
+                    try:
+                        tp = self.doc[target]
+                        p = pm.Point(to) * tp.rotation_matrix
+                        item["fy"] = max(0.0, min(1.0, (p.y - tp.rect.y0) / (tp.rect.height or 1)))
+                    except Exception:
+                        pass
+            elif kind_id in (pm.LINK_LAUNCH, pm.LINK_GOTOR) and lk.get("file"):
+                item["kind"], item["file"] = "file", lk["file"]
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _insert_link(page, frac, target):
+        """Insert one link. `frac` is in display (rotated) coordinates; target is
+        {"uri": str} or {"page": int}."""
+        pm = mupdf()
+        rect = PdfDocument._rect_from_frac(page, frac) * page.derotation_matrix
+        rect.normalize()
+        if target.get("uri"):
+            link = {"kind": pm.LINK_URI, "from": rect, "uri": target["uri"]}
+        else:
+            link = {"kind": pm.LINK_GOTO, "from": rect, "page": int(target["page"]),
+                    "to": pm.Point(0, 0)}
+        page.insert_link(link)
+
+    @staticmethod
+    def _delete_link(page, xref):
+        for lk in page.get_links():
+            if lk.get("xref") == xref:
+                page.delete_link(lk)
+                return
+        raise ValueError("Link not found.")
+
+    def add_links(self, index: int, fracs, target):
+        """Add a link (one hot area per rect in `fracs`) on page `index` pointing to target."""
+        def op(doc):
+            page = doc[index]
+            for f in fracs:
+                self._insert_link(page, f, target)
+        self._modify("Add link", op, rerender=[index])
+
+    def set_link_target(self, index: int, xref: int, target):
+        """Change where an existing link points (delete + re-insert at the same spot)."""
+        link = next((l for l in self.page_links(index) if l["xref"] == xref), None)
+        if link is None:
+            raise ValueError("Link not found.")
+
+        def op(doc):
+            page = doc[index]
+            self._delete_link(page, xref)
+            self._insert_link(page, link["frac"], target)
+        self._modify("Edit link", op, rerender=[index])
+
+    def delete_link(self, index: int, xref: int):
+        def op(doc):
+            self._delete_link(doc[index], xref)
+        self._modify("Remove link", op, rerender=[index])
+
     def annotation_text(self, index: int, xref: int):
         for a in self.doc[index].annots():
             if a.xref == xref:

@@ -6,15 +6,15 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
-from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter
+from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QKeySequence, QPainter
 from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMenu, QMessageBox, QSizePolicy, QSpinBox, QSplitter, QStyle,
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from dialogs import (CropScopeDialog, ImagesDialog, InsertBlankDialog,
-                     InsertFileDialog, MergeDialog, OcrDialog, PageRangeDialog,
+                     InsertFileDialog, LinkDialog, MergeDialog, OcrDialog, PageRangeDialog,
                      PrintDialog, ScanDialog)
 from document import (CONVERTIBLE_EXTS, IMAGE_EXTS, PT_PER_MM, OperationCancelled,
                       PdfDocument, file_kind)
@@ -183,6 +183,7 @@ class MainWindow(QMainWindow):
             self.act_highlight: "highlight", self.act_tool_pen: "pen",
             self.act_tool_rect: "rect", self.act_tool_line: "line",
             self.act_tool_arrow: "arrow", self.act_tool_text: "text",
+            self.act_tool_link: "link",
             self.act_del_annots: "eraser",
         }
 
@@ -304,6 +305,14 @@ class MainWindow(QMainWindow):
         self.act_tool_line = tool("Line", "line")
         self.act_tool_arrow = tool("Arrow", "arrow")
         self.act_tool_text = tool("Text box", "textbox")
+        self.act_tool_link = tool("Link", "link")
+        self.act_tool_link.setToolTip("Link — select text to link (or select text first, then click)")
+        self.act_add_link = self._act("Add link…", self.add_link, "Ctrl+L")
+        self.act_add_link.setToolTip("Turn the selected text into a link (or drag out a link area)")
+        self.act_back = self._act("Back", self.navigate_back, "Alt+Left")
+        self.act_back.setToolTip("Return to where you were before following a link")
+        self._nav_history = []        # (page, fy) positions to return to after following links
+        self.act_back.setEnabled(False)
         self.act_tool_select.setChecked(True)
         self.tool_group.triggered.connect(self._on_tool_triggered)
         # Esc leaves a drawing tool. Only enabled while one is active, so Esc keeps its
@@ -322,7 +331,8 @@ class MainWindow(QMainWindow):
         self.act_del_annots = self._act("Delete annotations", self.delete_annotations)
 
         self._tool_actions = [self.act_tool_select, self.act_tool_pen, self.act_tool_rect,
-                              self.act_tool_line, self.act_tool_arrow, self.act_tool_text]
+                              self.act_tool_line, self.act_tool_arrow, self.act_tool_text,
+                              self.act_tool_link]
 
         # Actions that require an open document
         self._doc_actions = [
@@ -333,7 +343,7 @@ class MainWindow(QMainWindow):
             self.act_insert_file, self.act_insert_images, self.act_crop, self.act_reset_crop,
             self.act_anno_color, self.act_del_annot, self.act_del_annots, self.act_flatten_pdf,
             self.act_scan, self.act_ocr, self.act_find, self.act_find_next, self.act_find_prev,
-            *self._tool_actions,
+            self.act_add_link, *self._tool_actions,
         ]
 
     def _build_menus(self):
@@ -373,7 +383,7 @@ class MainWindow(QMainWindow):
                   self.act_fit_width, self.act_fit_page):
             m.addAction(a)
         m.addSeparator()
-        for a in (self.act_first, self.act_prev, self.act_next, self.act_last):
+        for a in (self.act_first, self.act_prev, self.act_next, self.act_last, self.act_back):
             m.addAction(a)
         m.addSeparator()
         m.addAction(self.act_thumbs)
@@ -403,6 +413,9 @@ class MainWindow(QMainWindow):
         for a in (self.act_tool_pen, self.act_tool_rect, self.act_tool_line,
                   self.act_tool_arrow, self.act_tool_text):
             m.addAction(a)
+        m.addSeparator()
+        m.addAction(self.act_tool_link)
+        m.addAction(self.act_add_link)
         m.addSeparator()
         m.addAction(self.act_anno_color)
         m.addAction(self.act_del_annot)
@@ -517,7 +530,7 @@ class MainWindow(QMainWindow):
         atb.addWidget(self.highlight_combo)
         atb.addSeparator()
         for a in (self.act_tool_pen, self.act_tool_rect, self.act_tool_line,
-                  self.act_tool_arrow, self.act_tool_text):
+                  self.act_tool_arrow, self.act_tool_text, self.act_tool_link):
             atb.addAction(a)
         atb.addSeparator()
         atb.addAction(self.act_anno_color)
@@ -567,6 +580,8 @@ class MainWindow(QMainWindow):
         self.view.annotation_moved.connect(self._on_annotation_moved)
         self.view.annotation_edit_requested.connect(self._on_annotation_edit_requested)
         self.view.field_value_committed.connect(self._on_field_committed)
+        self.view.link_activated.connect(self._on_link_activated)
+        self.document.changed.connect(self._on_document_reset_history)
         self.view.set_draw_color(self._anno_color)
         self.view.set_draw_width(2.0)
         self.view.set_show_fields(self.act_show_fields.isChecked())
@@ -1251,6 +1266,11 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Pointer mode", 2000)
             return
         name = action.data()
+        if name == "link" and self.view.tool == "select" and self.view.has_selection():
+            # Text already selected: link it right away and stay in Select mode
+            self.act_tool_select.setChecked(True)
+            self.add_link()
+            return
         if name != "select" and self.act_crop.isChecked():
             self.act_crop.setChecked(False)
         self.view.set_tool(name)
@@ -1264,6 +1284,9 @@ class MainWindow(QMainWindow):
             "line": "Line: drag to draw a straight line.",
             "arrow": "Arrow: drag to draw an arrow annotation.",
             "textbox": "Text box: drag out a box (or single-click), then type.",
+            "link": "Link: select the text to link (drag, or double-click a word), then choose "
+                    "a web address or a page. Drag where there is no text to link an area "
+                    "(e.g. an image).",
         }
         tip = tips.get(name, "")
         if name != "select":
@@ -1310,6 +1333,9 @@ class MainWindow(QMainWindow):
                 return
             self._run(self.document.add_textbox, page, data["frac"], text, data["color"],
                       self.font_combo.currentData())
+        elif kind == "link":
+            self._create_link(page, data["fracs"])
+            self.view.clear_selection()
         # Drawing tools stay active so several annotations can be drawn in a row;
         # Esc (or clicking Select text) returns to the Select tool.
 
@@ -1403,7 +1429,93 @@ class MainWindow(QMainWindow):
                 m.addAction("Delete this annotation", lambda: self._delete_one_annotation(page, xref))
                 m.exec(self.view.viewport().mapToGlobal(pos))
                 return
+            link_hit = self.view.link_at(pos)
+            if link_hit is not None:
+                self._link_menu(*link_hit).exec(self.view.viewport().mapToGlobal(pos))
+                return
         self._page_menu().exec(self.view.viewport().mapToGlobal(pos))
+
+    # ---- Hyperlinks
+    def _link_menu(self, page, link):
+        m = QMenu(self)
+        m.addAction("Open link" if link["kind"] != "goto" else f"Go to page {link['page'] + 1}",
+                    lambda: self._on_link_activated(link))
+        if link["kind"] == "uri":
+            m.addAction("Copy link address",
+                        lambda: QApplication.clipboard().setText(link["uri"]))
+        if link["kind"] in ("uri", "goto"):
+            m.addAction("Edit link…", lambda: self._edit_link(page, link))
+        m.addAction("Remove link", lambda: self._remove_link(page, link))
+        return m
+
+    def _on_link_activated(self, link):
+        kind = link["kind"]
+        if kind == "goto":
+            self._nav_history.append(self.view.current_location())
+            del self._nav_history[:-50]
+            self.act_back.setEnabled(True)
+            self.view.go_to_location(link["page"], link["fy"])
+        elif kind == "uri":
+            url = QUrl(link["uri"])
+            if url.scheme().lower() not in ("http", "https", "mailto"):
+                ans = QMessageBox.question(
+                    self, APP_NAME, f"This link opens:\n\n{link['uri']}\n\nOpen it?")
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            if not QDesktopServices.openUrl(url):
+                QMessageBox.warning(self, APP_NAME, f"Could not open the link:\n{link['uri']}")
+        elif kind == "file":
+            path = link["file"]
+            if not os.path.isabs(path) and self.document.path:
+                path = os.path.join(os.path.dirname(self.document.path), path)
+            ans = QMessageBox.question(
+                self, APP_NAME, f"This link opens a file on your computer:\n\n{path}\n\n"
+                                "Only open files you trust. Open it?")
+            if ans == QMessageBox.StandardButton.Yes and \
+                    not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+                QMessageBox.warning(self, APP_NAME, f"Could not open:\n{path}")
+        else:
+            self.statusBar().showMessage("This kind of link is not supported", 3000)
+
+    def navigate_back(self):
+        if self._nav_history:
+            self.view.go_to_location(*self._nav_history.pop())
+        self.act_back.setEnabled(bool(self._nav_history))
+
+    def _on_document_reset_history(self, reset):
+        if reset:
+            self._nav_history.clear()
+            self.act_back.setEnabled(False)
+
+    def add_link(self):
+        """Link the selected text, or switch to the Link tool when nothing is selected."""
+        data = self.view.selection_quads()
+        if data:
+            page, rects = data
+            if self._create_link(page, rects):
+                self.view.clear_selection()
+            return
+        self.act_tool_link.setChecked(True)
+        self._on_tool_triggered(self.act_tool_link)
+
+    def _create_link(self, page, fracs):
+        dlg = LinkDialog(self, self.document.page_count, self.view.current_page)
+        if dlg.exec() != LinkDialog.DialogCode.Accepted:
+            return False
+        ok, _ = self._run(self.document.add_links, page, fracs, dlg.target())
+        if ok:
+            self.statusBar().showMessage("Link added (undoable)", 3000)
+        return ok
+
+    def _edit_link(self, page, link):
+        dlg = LinkDialog(self, self.document.page_count, self.view.current_page, link)
+        if dlg.exec() == LinkDialog.DialogCode.Accepted:
+            self._run(self.document.set_link_target, page, link["xref"], dlg.target())
+
+    def _remove_link(self, page, link):
+        ok, _ = self._run(self.document.delete_link, page, link["xref"])
+        if ok:
+            self.statusBar().showMessage("Link removed (undoable)", 3000)
 
     def _delete_one_annotation(self, page, xref):
         ok, _ = self._run(self.document.delete_annotation, page, xref)

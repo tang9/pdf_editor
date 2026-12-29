@@ -26,6 +26,7 @@ Prebuilt Windows and macOS binaries are attached to each [GitHub Release](../../
 - Continuous scrolling, zoom (fit width / fit page / custom, Ctrl + wheel, macOS trackpad pinch), page jump.
 - **Sidebar** (F4) with three views: **Pages** (thumbnails), **Bookmarks** (the PDF's outline — click to jump to the exact spot) and **Notes** (every annotation, grouped by page, with the highlighted text or text-box content; click to jump, double-click a text box to edit, right-click to delete).
 - **Find text** (Ctrl+F): search the whole document, jump between matches (Enter / Shift+Enter), with every hit highlighted. Chinese / Japanese / Korean phrases match even when split across lines or broken up by OCR spaces, and full-width / half-width forms are treated alike. Searches the real text layer, so image-only scans need OCR first (see below).
+- **Hyperlinks**: links in the PDF show a hand cursor and their destination on hover. Click to open a web address in your browser or jump to a page in the document. **Back** (Alt+←) returns to where you were. Links to files or unusual address types ask before opening.
 - Pages render on demand and stay crisp on high-DPI / scaled displays.
 - **Reading background** for eye comfort: Normal / Sepia / Green / Dark (night mode) — a view-only tint, the file is unchanged. The choice is remembered.
 
@@ -45,6 +46,7 @@ Prebuilt Windows and macOS binaries are attached to each [GitHub Release](../../
 - Highlight selected text, with a choice of highlight color.
 - Pen (freehand), rectangle, line and arrow, with a color picker and line width.
 - Text boxes that auto-fit their content, with a selectable font size (Chinese / Japanese / Korean text included).
+- **Links**: select text, then click the Link tool (or press Ctrl+L). Or pick the Link tool first, then drag over text or double-click a word. Then choose a web address / e-mail or a page in this document. To link an area with no text (e.g. an image), drag a box there with the Link tool. Right-click a link to open it, copy its address, edit it or remove it.
 - Move an annotation by dragging, edit a text box's text or font size, delete a single annotation or all annotations on a page.
 - **Flatten PDF…** (File menu): export a new PDF — for a chosen page range — with annotations baked into the page content (still vector, text stays selectable).
 
